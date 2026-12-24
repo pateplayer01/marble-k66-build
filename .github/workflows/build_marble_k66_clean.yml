@@ -1,0 +1,167 @@
+name: Build Marble 6.6.165 Kernel + system_dlkm
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_mode:
+        description: "KernelSU mode (ksunext_latest = built-in KernelSU-Next dev with full selinux_hide, clean = 0 KSU for LKM)"
+        type: choice
+        default: "ksunext_latest"
+        options:
+          - "ksunext_latest"
+          - "clean"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex git \
+            kmod libelf-dev libssl-dev pahole python3 rsync tar xz-utils zip zstd
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Download AOSP Clang r510928 (exact 11368308 toolchain)
+        run: |
+          mkdir -p "$HOME/clang-r510928"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android15-release/clang-r510928.tar.gz" \
+            | tar -xz -C "$HOME/clang-r510928"
+          "$HOME/clang-r510928/bin/clang" --version
+
+      - name: Clone tgiraud2007 sm8450 6.6.165 kernel (commit b89dadab7fd9)
+        run: |
+          git clone --depth=1 -b seventeen-qpr2 \
+            https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6.git kernel
+          cd kernel
+          git log -1 --oneline
+
+      - name: Configure KernelSU mode (${{ inputs.ksu_mode }})
+        working-directory: kernel
+        run: |
+          if [ "${{ inputs.ksu_mode }}" = "ksunext_latest" ]; then
+            rm -rf drivers/kernelsu KernelSU-Next
+            # Full history clone (no --depth=1) so KSU_VERSION = 30000 + git rev-list --count HEAD (~33768+)
+            git clone -b dev https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+            ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+            echo "KernelSU-Next HEAD: $(git -C KernelSU-Next log -1 --oneline)"
+            echo "KernelSU-Next commit count: $(git -C KernelSU-Next rev-list --count HEAD)"
+          fi
+
+      - name: Generate .config (matching PixelOS 6.6.165 ABI)
+        working-directory: kernel
+        run: |
+          export PATH="$HOME/clang-r510928/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export KCFLAGS="-D__ANDROID_COMMON_KERNEL__"
+
+          make O=out gki_defconfig
+
+          # Match exact PixelOS 6.6.165 ABI + KMI localversion (LTO_NONE, no symbol trim)
+          ./scripts/config --file out/.config \
+            -e LTO_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL \
+            -d TRIM_UNUSED_KSYMS -u UNUSED_KSYMS_WHITELIST \
+            -e MODVERSIONS \
+            -e MODULE_SIG -e MODULE_SIG_ALL -e MODULE_SIG_PROTECT -e MODULE_SIG_SHA1 \
+            -d LOCALVERSION_AUTO \
+            --set-str LOCALVERSION "-android15-8-gb89dadab7fd9-4k"
+
+          if [ "${{ inputs.ksu_mode }}" = "clean" ]; then
+            ./scripts/config --file out/.config -d KSU
+          else
+            ./scripts/config --file out/.config -e KSU
+          fi
+
+          make O=out olddefconfig
+
+          echo "=== Key config verification ==="
+          grep -E "^(# )?CONFIG_(KSU|LTO_|MODVERSIONS|MODULE_SIG|TRIM_UNUSED_KSYMS|LOCALVERSION|CFI_CLANG|TOUCHSCREEN_SYNAPTICS_TCM_S3907|PDR_INDICATION)" out/.config || true
+          if [ "${{ inputs.ksu_mode }}" = "clean" ]; then
+            grep -q "^# CONFIG_KSU is not set$" out/.config
+          else
+            grep -q "^CONFIG_KSU=y$" out/.config
+          fi
+
+      - name: Build Image + signed system_dlkm modules
+        working-directory: kernel
+        run: |
+          export PATH="$HOME/clang-r510928/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export KCFLAGS="-D__ANDROID_COMMON_KERNEL__"
+          export KBUILD_BUILD_USER="kleaf"
+          export KBUILD_BUILD_HOST="build-host"
+
+          NPROC=$(nproc --all)
+          make -j"$NPROC" O=out Image modules
+
+          mkdir -p "$GITHUB_WORKSPACE/out_bundle/modules"
+          make -j"$NPROC" O=out INSTALL_MOD_PATH="$GITHUB_WORKSPACE/mod_stage" INSTALL_MOD_STRIP=1 modules_install
+
+      - name: Verify ABI CRCs & module signatures
+        working-directory: kernel
+        run: |
+          echo "=== 1. Check 5 core GKI ABI CRCs against PixelOS 6.6.165 ==="
+          python3 - << 'PY'
+          expected = {
+              "module_layout": "0x4e276f37",
+              "runqueues": "0x6e40dfd2",
+              "sched_clock": "0xe94986d6",
+              "_printk": "0x92997ed8",
+              "__platform_driver_register": "0x279498f1",
+          }
+          actual = {}
+          with open("out/Module.symvers") as f:
+              for line in f:
+                  parts = line.strip().split("\t")
+                  if len(parts) >= 2:
+                      actual[parts[1]] = parts[0].lower()
+          bad = 0
+          for sym, exp in expected.items():
+              got = actual.get(sym, "MISSING")
+              ok = (got == exp)
+              print(f"  {sym:30s}: got={got} expect={exp} -> {'OK' if ok else 'MISMATCH!'}")
+              if not ok:
+                  bad += 1
+          assert bad == 0, f"{bad} core ABI CRC mismatches!"
+          print("ALL 5 CORE GKI ABI CRCS MATCH 100%!")
+          PY
+
+          echo "=== 2. Flatten signed .ko modules & check signatures ==="
+          OUT_DIR="$GITHUB_WORKSPACE/out_bundle"
+          cp out/arch/arm64/boot/Image "$OUT_DIR/Image"
+          cp out/Module.symvers "$OUT_DIR/Module.symvers"
+          cp out/.config "$OUT_DIR/kernel.config"
+
+          MOD_ROOT=$(find "$GITHUB_WORKSPACE/mod_stage/lib/modules" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          echo "MOD_ROOT=$MOD_ROOT"
+          find "$MOD_ROOT" -name "*.ko" -exec cp {} "$OUT_DIR/modules/" \;
+          cp "$MOD_ROOT/modules.alias" "$OUT_DIR/modules/" || true
+          cp "$MOD_ROOT/modules.dep" "$OUT_DIR/modules/modules.dep.orig" || true
+
+          for m in zram.ko zsmalloc.ko bluetooth.ko btqca.ko cctrng.ko rfkill.ko; do
+            f="$OUT_DIR/modules/$m"
+            test -f "$f"
+            grep -a -q "~Module signature appended~" "$f"
+            echo "  SIGNED OK: $m ($(stat -c%s "$f") B)"
+          done
+          echo "Total .ko files built: $(ls "$OUT_DIR/modules"/*.ko | wc -l)"
+
+          strings "$OUT_DIR/Image" | grep -m1 "^Linux version 6\.6\." || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marble-6.6.165-${{ inputs.ksu_mode }}-bundle
+          path: out_bundle/
+          retention-days: 14
